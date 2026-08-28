@@ -22,6 +22,7 @@ from services.hf_trash_classifier import (
     HuggingFaceTrashClassifier,
     HuggingFaceInferenceError,
     HuggingFaceAuthError,
+    HuggingFacePermissionError,
     HuggingFaceModelLoadingError,
     HuggingFaceRateLimitError,
     DEFAULT_HF_MODEL,
@@ -247,6 +248,20 @@ def detect_waste():
                     "details": auth_err.details,
                     "model": HUGGINGFACE_MODEL,
                 }), 401
+
+            except HuggingFacePermissionError as perm_err:
+                logger.error("Hugging Face Permission Error (403): %s", perm_err.message)
+                return jsonify({
+                    "error": "Hugging Face Permission Error (403)",
+                    "message": (
+                        "Your Hugging Face token lacks the 'Make calls to Inference Providers' permission. "
+                        "To fix this: Go to https://huggingface.co/settings/tokens, create a new token, "
+                        "and under Permissions check 'Make calls to Inference Providers' (or select a classic 'Read' token). "
+                        "Then update HUGGINGFACE_API_KEY in backend/.env."
+                    ),
+                    "details": perm_err.details,
+                    "model": HUGGINGFACE_MODEL,
+                }), 403
 
             except HuggingFaceModelLoadingError as load_err:
                 logger.warning("Hugging Face Model is warming up: %s", load_err.message)

@@ -1,0 +1,93 @@
+# ==============================================================================
+# EcoSort AI - Git Ignore Configuration
+# ==============================================================================
+
+# Python bytecode and caches
+__pycache__/
+*.py[cod]
+*$py.class
+*.pyo
+*.pyd
+
+# Virtual environments
+.venv/
+venv/
+env/
+ENV/
+env.bak/
+venv.bak/
+
+# Environment variables and credentials
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+*.cert
+*.token
+*credentials*.json
+
+# Operating System files (macOS, Windows, Linux)
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+.Spotlight-V100
+.Trashes
+ehthumbs.db
+Thumbs.db
+
+# Logs and runtime traces
+*.log
+logs/
+*.pid
+*.seed
+
+# Node / frontend build dependencies
+node_modules/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+
+# Build, packaging, and distribution outputs
+build/
+dist/
+*.egg-info/
+.eggs/
+*.whl
+
+# Testing and coverage artifacts
+.pytest_cache/
+.coverage
+.coverage.*
+htmlcov/
+.tox/
+.nox/
+
+# Machine learning model caches and large weights
+# Model weights must be downloaded at runtime from Hugging Face Hub, not stored in Git
+*.h5
+*.keras
+*.ckpt
+*.pt
+*.pth
+*.onnx
+*.safetensors
+*.bin
+.cache/
+hf_cache/
+models_cache/
+
+# Temporary and backup files
+*.tmp
+*.bak
+*.swp
+*.swo
+*~
+.temp/
+
+# IDE and Editor configurations
+.idea/
+.vscode/
+*.sublime-project
+*.sublime-workspace

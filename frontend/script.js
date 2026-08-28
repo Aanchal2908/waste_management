@@ -393,6 +393,12 @@ function handleDetectionError(result, statusCode) {
   if (statusCode === 401) {
     title = 'Hugging Face API Key Required';
     message = result.message || 'HUGGINGFACE_API_KEY is missing or invalid in backend/.env. Please configure your Hugging Face token.';
+  } else if (statusCode === 403) {
+    title = 'Token Permission Error (403)';
+    message = result.message || 'Your Hugging Face token lacks the "Make calls to Inference Providers" permission. Go to Hugging Face Settings > Access Tokens, create a token with Inference Provider permission (or a classic Read token), and update backend/.env.';
+  } else if (statusCode === 400) {
+    title = 'Model Deployment Required (400)';
+    message = result.error || 'This Keras model is not hosted on Hugging Face free serverless router. Deploy it to a Hugging Face Inference Endpoint or set up local weights.';
   } else if (statusCode === 503) {
     title = 'Model Warming Up';
     message = result.error || 'The Hugging Face model is currently loading into memory. Please wait a few moments and click Retry.';

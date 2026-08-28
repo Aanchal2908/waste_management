@@ -256,14 +256,34 @@ class HuggingFaceInferenceError(Exception):
 
 
 class HuggingFaceAuthError(HuggingFaceInferenceError):
-    """Raised when Hugging Face API key is missing or invalid."""
+    """Raised when Hugging Face API key is missing or invalid (HTTP 401)."""
 
     def __init__(self, message: str = "Hugging Face API key is missing or unauthorized."):
         super().__init__(
             message=message,
             status_code=401,
             details={
-                "hint": "Set HUGGINGFACE_API_KEY in your backend/.env file with a valid read token from https://huggingface.co/settings/tokens"
+                "hint": "Set HUGGINGFACE_API_KEY in your backend/.env file with a valid token from https://huggingface.co/settings/tokens"
+            },
+        )
+
+
+class HuggingFacePermissionError(HuggingFaceInferenceError):
+    """Raised when Hugging Face token lacks inference provider permissions (HTTP 403)."""
+
+    def __init__(
+        self,
+        message: str = "Hugging Face token does not have permission to call Inference Providers."
+    ):
+        super().__init__(
+            message=message,
+            status_code=403,
+            details={
+                "hint": (
+                    "Your Hugging Face token was created without the 'Make calls to Inference Providers' permission. "
+                    "Go to https://huggingface.co/settings/tokens, create or edit your token, check 'Make calls to Inference Providers' "
+                    "(under Inference permissions, or create a classic 'Read' token), then update HUGGINGFACE_API_KEY in backend/.env."
+                )
             },
         )
 
@@ -390,21 +410,37 @@ class HuggingFaceTrashClassifier:
                 "Please configure a Hugging Face user access token."
             )
 
-        headers = {
-            "Authorization": f"Bearer {self.api_key.strip()}",
-            "Content-Type": "image/jpeg",
-            "Accept": "application/json",
-            "x-use-cache": "true",
-            "x-wait-for-model": "true",
-        }
+        is_hf_space = ".hf.space" in self.api_url
+
+        if is_hf_space:
+            import base64
+            b64_img = f"data:image/jpeg;base64,{base64.b64encode(image_bytes).decode('utf-8')}"
+            headers = {
+                "Authorization": f"Bearer {self.api_key.strip()}",
+                "Content-Type": "application/json",
+            }
+            space_url = self.api_url.rstrip("/")
+            if not space_url.endswith("/predict") and not space_url.endswith("/run/predict"):
+                space_url += "/api/predict"
+            call_url = space_url
+            post_kwargs = {"headers": headers, "json": {"data": [b64_img]}}
+        else:
+            headers = {
+                "Authorization": f"Bearer {self.api_key.strip()}",
+                "Content-Type": "image/jpeg",
+                "Accept": "application/json",
+                "x-use-cache": "true",
+                "x-wait-for-model": "true",
+            }
+            call_url = self.api_url
+            post_kwargs = {"headers": headers, "data": image_bytes}
 
         try:
-            logger.info("Calling Hugging Face Inference endpoint: %s", self.api_url)
+            logger.info("Calling Hugging Face Inference endpoint: %s", call_url)
             response = requests.post(
-                self.api_url,
-                headers=headers,
-                data=image_bytes,
+                call_url,
                 timeout=(10.0, float(self.timeout)),
+                **post_kwargs,
             )
         except requests.exceptions.Timeout:
             raise HuggingFaceInferenceError(
@@ -429,6 +465,18 @@ class HuggingFaceTrashClassifier:
                 "Hugging Face authorization failed. Your HUGGINGFACE_API_KEY is invalid or expired."
             )
 
+        if status == 403:
+            error_msg = response.text
+            try:
+                err_json = response.json()
+                if "error" in err_json:
+                    error_msg = err_json["error"]
+            except Exception:
+                pass
+            raise HuggingFacePermissionError(
+                f"Hugging Face permission error (403): {error_msg}"
+            )
+
         if status == 429:
             raise HuggingFaceRateLimitError()
 
@@ -440,7 +488,7 @@ class HuggingFaceTrashClassifier:
                 est_time = None
             raise HuggingFaceModelLoadingError(estimated_time=est_time)
 
-        if status >= 400:
+        if status == 400:
             error_msg = response.text
             try:
                 err_json = response.json()
@@ -448,9 +496,20 @@ class HuggingFaceTrashClassifier:
                     error_msg = err_json["error"]
             except Exception:
                 pass
+
+            if "not supported by provider" in error_msg.lower():
+                raise HuggingFaceInferenceError(
+                    f"Model '{self.model_name}' is a Keras model that is not supported by Hugging Face's free shared serverless router (hf-inference). To run this specific model, deploy it to a Hugging Face Dedicated Inference Endpoint and set HUGGINGFACE_INFERENCE_ENDPOINT in backend/.env, or download trashclassify_13.keras for local execution.",
+                    status_code=400,
+                    details={
+                        "is_unsupported_serverless": True,
+                        "model": self.model_name,
+                        "hint": "Deploy to Hugging Face Inference Endpoints or set HUGGINGFACE_LOCAL_MODEL_PATH.",
+                    },
+                )
             raise HuggingFaceInferenceError(
-                f"Hugging Face Inference API error ({status}): {error_msg}",
-                status_code=status,
+                f"Hugging Face Inference API error (400): {error_msg}",
+                status_code=400,
             )
 
         try:
@@ -465,7 +524,17 @@ class HuggingFaceTrashClassifier:
         if isinstance(predictions, dict):
             if "error" in predictions:
                 raise HuggingFaceInferenceError(predictions["error"], status_code=500)
-            if "predictions" in predictions and isinstance(predictions["predictions"], list):
+            if "data" in predictions and isinstance(predictions["data"], list):
+                # Gradio Space API response: [conf_dict, markdown, structured_json]
+                data_list = predictions["data"]
+                if len(data_list) > 2 and isinstance(data_list[2], dict) and "top_predictions" in data_list[2]:
+                    predictions = [
+                        {"label": p.get("label", p.get("display")), "score": p.get("score", 0.0)}
+                        for p in data_list[2]["top_predictions"]
+                    ]
+                elif len(data_list) > 0 and isinstance(data_list[0], dict):
+                    predictions = [{"label": k, "score": v} for k, v in data_list[0].items()]
+            elif "predictions" in predictions and isinstance(predictions["predictions"], list):
                 predictions = predictions["predictions"]
             else:
                 # If wrapped in single result

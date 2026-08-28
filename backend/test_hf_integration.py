@@ -13,6 +13,7 @@ from app import app
 from services.hf_trash_classifier import (
     HuggingFaceTrashClassifier,
     HuggingFaceAuthError,
+    HuggingFacePermissionError,
     HuggingFaceInferenceError,
     HuggingFaceModelLoadingError,
     HuggingFaceRateLimitError,
@@ -196,10 +197,36 @@ class TestFlaskEndpoints(unittest.TestCase):
         # Restore key
         app.view_functions["detect_waste"].__globals__["hf_classifier"].api_key = orig_key
 
+    def test_detect_waste_permission_error(self):
+        # Verify status 403 is returned when Hugging Face token lacks inference permission
+        classifier = app.view_functions["detect_waste"].__globals__["hf_classifier"]
+        orig_call = classifier._call_hf_inference_api
+
+        def raise_permission_error(_):
+            raise HuggingFacePermissionError("Hugging Face permission error (403): Token lacks permission")
+
+        classifier._call_hf_inference_api = raise_permission_error
+
+        sample_path = os.path.join(os.path.dirname(__file__), "plastic.jpg")
+        with open(sample_path, "rb") as img:
+            res = self.client.post(
+                "/detect-waste",
+                data={"image": (img, "plastic.jpg")},
+                content_type="multipart/form-data"
+            )
+
+        self.assertEqual(res.status_code, 403)
+        data = res.get_json()
+        self.assertIn("error", data)
+        self.assertIn("Hugging Face Permission Error (403)", data["error"])
+
+        classifier._call_hf_inference_api = orig_call
+
     def test_chat_missing_body(self):
-        # When GROQ_API_KEY is not configured, chat properly reports 500 missing key
+        # When GROQ_API_KEY is not configured or groq is unavailable, chat properly reports 500
         res = self.client.post("/chat", json={})
-        if not os.getenv("GROQ_API_KEY"):
+        groq_client = app.view_functions["chat"].__globals__.get("groq_client")
+        if not os.getenv("GROQ_API_KEY") or groq_client is None:
             self.assertEqual(res.status_code, 500)
             data = res.get_json()
             self.assertIn("Groq API key is missing", data["error"])

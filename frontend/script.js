@@ -5,7 +5,9 @@ const state = {
   voiceEnabled: true,
   stream: null,
   recognition: null,
-  lastCategory: null
+  lastCategory: null,
+  activeMode: null, // 'camera' | 'upload' | null
+  activeFile: null,  // File loaded for upload detection
 };
 
 const wasteCatalog = [
@@ -270,20 +272,42 @@ async function initializeCamera() {
     $('cameraFrame').classList.remove('active');
     $('cameraButton').innerHTML = '<span>◉</span> Start Camera';
     $('cameraResolution').textContent = 'NO SIGNAL';
+    if (state.activeMode === 'camera') {
+      state.activeMode = null;
+    }
     return;
   }
+
+  // Clear any existing upload preview when starting camera
+  const uploadedImg = $('uploadedPreview');
+  if (uploadedImg) {
+    if (uploadedImg._objectUrl) {
+      URL.revokeObjectURL(uploadedImg._objectUrl);
+      uploadedImg._objectUrl = null;
+    }
+    uploadedImg.src = '';
+  }
+  $('cameraFrame').classList.remove('has-upload');
+  $('imageUpload').value = '';
+  state.activeFile = null;
+
   if (!navigator.mediaDevices?.getUserMedia) {
-    $('analysisText').textContent = 'Camera access is unavailable. Demo detection is still ready.';
+    $('analysisText').textContent = 'Camera access is unavailable. You can upload a photo to scan.';
     return;
   }
   try {
-    state.stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' }, audio: false });
+    state.stream = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: 'environment', width: { ideal: 1280 }, height: { ideal: 720 } },
+      audio: false,
+    });
     $('cameraFeed').srcObject = state.stream;
     $('cameraFrame').classList.add('active');
     $('cameraButton').innerHTML = '<span>■</span> Stop Camera';
     $('cameraResolution').textContent = 'LIVE FEED';
+    state.activeMode = 'camera';
+    $('analysisText').textContent = 'Camera active. Point at waste and click "Detect Waste".';
   } catch (error) {
-    $('analysisText').textContent = 'Camera permission was declined. Try demo detection instead.';
+    $('analysisText').textContent = 'Camera permission was declined. You can upload a photo to scan.';
   }
 }
 
@@ -291,15 +315,13 @@ async function initializeCamera() {
 // HUGGING FACE WASTE DETECTION
 // Model: dvk65/trash-classifier-resnet50
 // =========================================================
-let lastUploadedFile = null;
 
-async function detectWaste(uploadedFile = null) {
-  if (uploadedFile instanceof File || uploadedFile instanceof Blob) {
-    lastUploadedFile = uploadedFile;
-  }
+async function detectWaste() {
+  const hasUpload = state.activeMode === 'upload' && state.activeFile;
+  const hasCamera = state.activeMode === 'camera' && state.stream;
 
   // Check if we have an image to analyze: either uploaded file or active camera stream
-  if (!lastUploadedFile && !state.stream) {
+  if (!hasUpload && !hasCamera) {
     $('analysisText').textContent = 'Please start the camera or upload a photo first.';
     showDustbinState(
       'idle',
@@ -332,24 +354,28 @@ async function detectWaste(uploadedFile = null) {
   try {
     const formData = new FormData();
 
-    if (lastUploadedFile && !state.stream) {
+    if (hasUpload) {
       // Use uploaded file directly
-      formData.append(
-        'image',
-        lastUploadedFile,
-        lastUploadedFile.name || 'uploaded_waste.jpg'
-      );
+      formData.append('image', state.activeFile, state.activeFile.name || 'uploaded_waste.jpg');
     } else {
-      // Capture frame from active camera
+      // Capture crisp center-cropped square frame from active camera
       const video = $('cameraFeed');
+      const vWidth = video.videoWidth || 640;
+      const vHeight = video.videoHeight || 480;
+
+      // Crop the square center matching the scanner reticle
+      const minDim = Math.min(vWidth, vHeight);
+      const sx = Math.max(0, Math.floor((vWidth - minDim) / 2));
+      const sy = Math.max(0, Math.floor((vHeight - minDim) / 2));
+
       const canvas = document.createElement('canvas');
-      canvas.width = video.videoWidth || 640;
-      canvas.height = video.videoHeight || 480;
+      canvas.width = minDim;
+      canvas.height = minDim;
       const ctx = canvas.getContext('2d');
-      ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+      ctx.drawImage(video, sx, sy, minDim, minDim, 0, 0, minDim, minDim);
 
       const blob = await new Promise((resolve) => {
-        canvas.toBlob(resolve, 'image/jpeg', 0.88);
+        canvas.toBlob(resolve, 'image/jpeg', 0.92);
       });
 
       formData.append('image', blob, 'camera_capture.jpg');
@@ -372,7 +398,6 @@ async function detectWaste(uploadedFile = null) {
 
     // Classification succeeded
     showWasteResult(result);
-
   } catch (error) {
     window.clearInterval(interval);
     $('cameraFrame').classList.remove('scanning');
@@ -381,7 +406,7 @@ async function detectWaste(uploadedFile = null) {
     console.error('Waste detection error:', error);
     showDetectionFailure(
       'Connection Error',
-      'Could not connect to the EcoSort backend. Ensure the Flask server is running on http://127.0.0.1:5000.'
+      'Could not connect to the EcoSort backend. Ensure the server is running on http://127.0.0.1:5000.'
     );
   }
 }
@@ -586,13 +611,60 @@ $('soundToggle').addEventListener('click', () => {
   $('soundToggle').setAttribute('aria-label', state.voiceEnabled ? 'Mute voice responses' : 'Enable voice responses');
 });
 
-// File upload handler - supports direct file classification without needing camera active
+// File upload handler - supports choosing photo, previewing in viewfinder, then clicking Detect Waste
 $('imageUpload').addEventListener('change', (event) => {
-  if (event.target.files && event.target.files.length > 0) {
-    const file = event.target.files[0];
-    $('analysisText').textContent = `Photo '${file.name}' selected. Analyzing with Hugging Face...`;
-    detectWaste(file);
+  if (!event.target.files || event.target.files.length === 0) {
+    return;
   }
+
+  const file = event.target.files[0];
+
+  // Validation: Accept JPEG, JPG, PNG, WEBP
+  const validTypes = ['image/jpeg', 'image/png', 'image/webp', 'image/jpg'];
+  const ext = (file.name || '').split('.').pop().toLowerCase();
+  const isValidExt = ['jpg', 'jpeg', 'png', 'webp'].includes(ext);
+
+  if (!validTypes.includes(file.type) && !isValidExt) {
+    $('analysisText').textContent = 'Invalid file format. Please upload a JPEG, PNG, or WEBP image.';
+    showDustbinState('warning', 'Please provide a valid image file (JPEG, PNG, or WEBP).', 'Invalid file format');
+    event.target.value = '';
+    return;
+  }
+
+  if (file.size > 15 * 1024 * 1024) {
+    $('analysisText').textContent = 'Image exceeds 15 MB. Please select a smaller photo.';
+    showDustbinState('warning', 'That image is too large. Please select a photo under 15 MB.', 'File too large');
+    event.target.value = '';
+    return;
+  }
+
+  // If camera was running, stop it cleanly
+  if (state.stream) {
+    state.stream.getTracks().forEach((track) => track.stop());
+    state.stream = null;
+    $('cameraFeed').srcObject = null;
+    $('cameraFrame').classList.remove('active');
+    $('cameraButton').innerHTML = '<span>◉</span> Start Camera';
+  }
+
+  // Display uploaded image preview in scanner area
+  const uploadedImg = $('uploadedPreview');
+  if (uploadedImg) {
+    if (uploadedImg._objectUrl) {
+      URL.revokeObjectURL(uploadedImg._objectUrl);
+    }
+    const objUrl = URL.createObjectURL(file);
+    uploadedImg._objectUrl = objUrl;
+    uploadedImg.src = objUrl;
+  }
+
+  state.activeMode = 'upload';
+  state.activeFile = file;
+
+  $('cameraFrame').classList.add('has-upload');
+  $('cameraResolution').textContent = 'PHOTO READY';
+  $('analysisText').textContent = `Photo '${file.name}' loaded. Click "Detect Waste" to classify.`;
+  showDustbinState('idle', `Photo "${file.name}" loaded! Click "Detect Waste" to identify it with Hugging Face.`, 'Photo ready');
 });
 
 document.addEventListener('keydown', (event) => {

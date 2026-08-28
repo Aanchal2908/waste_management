@@ -229,12 +229,13 @@ def classify_trash(image: Image.Image):
     rgb_image = image.convert("RGB").resize((224, 224))
     img_array = np.array(rgb_image, dtype=np.float32)
 
-    # ResNet-50 ImageNet preprocessing (caffe style: BGR mean subtraction, or standard normalized)
+    # Note: dvk65/trash-classifier-resnet50 model already contains
+    # Resizing and preprocess_input as internal layers (Layer 1 and Layer 2).
+    # Passing raw RGB [0, 255] enables clean, single preprocessing.
     img_batch = np.expand_dims(img_array, axis=0)
-    preprocessed = tf.keras.applications.resnet50.preprocess_input(img_batch)
 
     # Run inference
-    predictions = model.predict(preprocessed)
+    predictions = model.predict(img_batch)
     probs = predictions[0]
 
     # Convert logits to probabilities if not already softmax

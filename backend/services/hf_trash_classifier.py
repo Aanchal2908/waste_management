@@ -323,6 +323,9 @@ class HuggingFaceTrashClassifier:
         self.api_key = api_key or os.getenv("HUGGINGFACE_API_KEY") or os.getenv("HF_TOKEN")
         self.model_name = model_name or os.getenv("HUGGINGFACE_MODEL") or DEFAULT_HF_MODEL
         self.endpoint_url = endpoint_url or os.getenv("HUGGINGFACE_INFERENCE_ENDPOINT")
+        self.space_url = os.getenv("HUGGINGFACE_SPACE_URL") or (
+            self.endpoint_url if self.endpoint_url and (".hf.space" in self.endpoint_url or "7860" in self.endpoint_url) else None
+        )
         self.local_model_path = local_model_path or os.getenv("HUGGINGFACE_LOCAL_MODEL_PATH")
         self.timeout = timeout
         self._local_model = None
@@ -332,6 +335,27 @@ class HuggingFaceTrashClassifier:
             self.api_url = self.endpoint_url
         else:
             self.api_url = f"{HF_ROUTER_BASE}/{self.model_name}"
+
+    @staticmethod
+    def _has_tensorflow() -> bool:
+        """Returns True if TensorFlow is installed and importable in this environment."""
+        try:
+            import tensorflow as tf  # pylint: disable=import-outside-toplevel # noqa: F401
+            return True
+        except Exception:
+            return False
+
+    def _get_space_url(self) -> Optional[str]:
+        """Returns the active Hugging Face Space URL if configured or reachable locally."""
+        if self.space_url:
+            return self.space_url
+        try:
+            res = requests.get("http://127.0.0.1:7860/info", timeout=0.8)
+            if res.status_code == 200:
+                return "http://127.0.0.1:7860"
+        except Exception:
+            pass
+        return None
 
     def is_configured(self) -> bool:
         """Returns True if the service has an API key or local model available."""
@@ -403,37 +427,42 @@ class HuggingFaceTrashClassifier:
         return clean, None
 
     def _call_hf_inference_api(self, image_bytes: bytes) -> List[Dict[str, Any]]:
-        """Executes inference via Hugging Face Inference API / Router."""
+        """Executes inference via Hugging Face Inference API, Space, or Hub model."""
         if not self.api_key:
             raise HuggingFaceAuthError(
                 "HUGGINGFACE_API_KEY is not configured in backend/.env. "
                 "Please configure a Hugging Face user access token."
             )
 
-        is_hf_space = ".hf.space" in self.api_url
+        # 1. If Space is available (either configured or running locally), use it
+        active_space = self._get_space_url()
+        if active_space:
+            try:
+                return self._call_space_api(image_bytes, active_space)
+            except Exception as space_err:
+                logger.warning("Space API call to %s failed: %s, checking fallbacks...", active_space, space_err)
 
-        if is_hf_space:
-            import base64
-            b64_img = f"data:image/jpeg;base64,{base64.b64encode(image_bytes).decode('utf-8')}"
-            headers = {
-                "Authorization": f"Bearer {self.api_key.strip()}",
-                "Content-Type": "application/json",
-            }
-            space_url = self.api_url.rstrip("/")
-            if not space_url.endswith("/predict") and not space_url.endswith("/run/predict"):
-                space_url += "/api/predict"
-            call_url = space_url
-            post_kwargs = {"headers": headers, "json": {"data": [b64_img]}}
-        else:
-            headers = {
-                "Authorization": f"Bearer {self.api_key.strip()}",
-                "Content-Type": "image/jpeg",
-                "Accept": "application/json",
-                "x-use-cache": "true",
-                "x-wait-for-model": "true",
-            }
-            call_url = self.api_url
-            post_kwargs = {"headers": headers, "data": image_bytes}
+        # 2. If TensorFlow is available, use direct in-process inference with weights from Hugging Face Hub
+        if self._has_tensorflow():
+            try:
+                img_buffer = np.frombuffer(image_bytes, dtype=np.uint8)
+                decoded_bgr = cv2.imdecode(img_buffer, cv2.IMREAD_COLOR)
+                if decoded_bgr is not None:
+                    rgb_img = cv2.cvtColor(decoded_bgr, cv2.COLOR_BGR2RGB)
+                    return self._call_local_model(rgb_img)
+            except Exception as tf_err:
+                logger.warning("Local TensorFlow inference failed: %s, falling back to API...", tf_err)
+
+        # 3. Standard Hugging Face Inference API / Router
+        headers = {
+            "Authorization": f"Bearer {self.api_key.strip()}",
+            "Content-Type": "image/jpeg",
+            "Accept": "application/json",
+            "x-use-cache": "true",
+            "x-wait-for-model": "true",
+        }
+        call_url = self.api_url
+        post_kwargs = {"headers": headers, "data": image_bytes}
 
         try:
             logger.info("Calling Hugging Face Inference endpoint: %s", call_url)
@@ -550,7 +579,7 @@ class HuggingFaceTrashClassifier:
         return predictions
 
     def _call_local_model(self, rgb_image: np.ndarray) -> List[Dict[str, Any]]:
-        """Executes inference locally using TensorFlow/Keras if installed and model file exists."""
+        """Executes inference locally using TensorFlow/Keras with weights from Hugging Face Hub."""
         try:
             import tensorflow as tf  # pylint: disable=import-outside-toplevel
         except ImportError:
@@ -560,19 +589,35 @@ class HuggingFaceTrashClassifier:
             )
 
         if self._local_model is None:
-            if not self.local_model_path or not os.path.exists(self.local_model_path):
-                raise HuggingFaceInferenceError(
-                    f"Local model file not found at: {self.local_model_path}",
-                    status_code=404,
+            model_path = self.local_model_path
+            if not model_path or not os.path.exists(model_path):
+                from huggingface_hub import hf_hub_download  # pylint: disable=import-outside-toplevel
+                logger.info(
+                    "Downloading/loading model '%s' from Hugging Face Hub...",
+                    self.model_name
                 )
-            logger.info("Loading local Keras model from %s...", self.local_model_path)
-            self._local_model = tf.keras.models.load_model(self.local_model_path)
+                model_path = hf_hub_download(
+                    repo_id=self.model_name,
+                    filename="trashclassify_13.keras",
+                )
 
-        # Preprocess input (Resizing to 224x224, float32, / 255.0)
-        resized = cv2.resize(rgb_image, (224, 224), interpolation=cv2.INTER_AREA)
-        input_batch = np.expand_dims(resized.astype(np.float32), axis=0)
+            logger.info("Loading Keras model from %s...", model_path)
+            RESNET_PREPROCESS = tf.keras.applications.resnet50.preprocess_input
+            self._local_model = tf.keras.models.load_model(
+                model_path,
+                custom_objects={"preprocess_input": RESNET_PREPROCESS},
+                safe_mode=False,
+            )
 
-        preds = self._local_model.predict(input_batch, verbose=0)[0]
+        # Preprocess input (matches hf_space_demo/app.py exactly)
+        from PIL import Image  # pylint: disable=import-outside-toplevel
+        pil_img = Image.fromarray(rgb_image).convert("RGB").resize((224, 224))
+        img_array = np.array(pil_img, dtype=np.float32)
+        img_batch = np.expand_dims(img_array, axis=0)
+        # Pass raw RGB [0, 255] tensor: the Keras model graph itself contains
+        # Layer 1: Resizing(224, 224) and Layer 2: lambda_3 (preprocess_input).
+        # Passing img_batch directly allows clean, single preprocessing without double-mean subtraction.
+        preds = self._local_model.predict(img_batch, verbose=0)[0]
         result = []
         for idx, score in enumerate(preds):
             label_name = TARGET_CLASSES[idx] if idx < len(TARGET_CLASSES) else f"class_{idx}"
@@ -580,6 +625,61 @@ class HuggingFaceTrashClassifier:
 
         result.sort(key=lambda x: x["score"], reverse=True)
         return result
+
+    def _call_space_api(self, image_bytes: bytes, space_url: str) -> List[Dict[str, Any]]:
+        """Executes inference via the Hugging Face Space Gradio API."""
+        base_url = space_url.rstrip("/")
+        files = {"files": ("waste.jpg", image_bytes, "image/jpeg")}
+        headers = {}
+        if self.api_key and "hf.space" in base_url:
+            headers["Authorization"] = f"Bearer {self.api_key.strip()}"
+
+        try:
+            up_res = requests.post(
+                f"{base_url}/upload",
+                files=files,
+                headers=headers,
+                timeout=(5.0, float(self.timeout)),
+            )
+            if up_res.status_code != 200:
+                raise HuggingFaceInferenceError(
+                    f"Failed to upload image to Hugging Face Space: {up_res.text}",
+                    status_code=502,
+                )
+            uploaded_path = up_res.json()[0]
+            pred_payload = {"data": [{"path": uploaded_path}]}
+            pred_res = requests.post(
+                f"{base_url}/api/predict",
+                json=pred_payload,
+                headers=headers,
+                timeout=(5.0, float(self.timeout)),
+            )
+            if pred_res.status_code != 200:
+                raise HuggingFaceInferenceError(
+                    f"Hugging Face Space prediction failed: {pred_res.text}",
+                    status_code=502,
+                )
+            data = pred_res.json().get("data", [])
+            if len(data) > 2 and isinstance(data[2], dict) and "top_predictions" in data[2]:
+                return [
+                    {"label": p.get("label", p.get("display")), "score": float(p.get("score", 0.0))}
+                    for p in data[2]["top_predictions"]
+                ]
+            elif len(data) > 0 and isinstance(data[0], dict):
+                conf_obj = data[0]
+                if "confidences" in conf_obj and isinstance(conf_obj["confidences"], list):
+                    return [
+                        {"label": c.get("label"), "score": float(c.get("confidence", 0.0))}
+                        for c in conf_obj["confidences"]
+                    ]
+                return [{"label": k, "score": float(v)} for k, v in conf_obj.items()]
+            else:
+                raise HuggingFaceInferenceError("Unexpected response structure from Hugging Face Space.")
+        except requests.exceptions.RequestException as err:
+            raise HuggingFaceInferenceError(
+                f"Could not connect to Hugging Face Space: {err}",
+                status_code=502,
+            )
 
     def classify_image(self, image_bytes: bytes) -> Dict[str, Any]:
         """Classifies an image using the Hugging Face model and normalizes the output.
@@ -594,13 +694,18 @@ class HuggingFaceTrashClassifier:
         # 1. Preprocess image
         processed_bytes, rgb_image, width, height = self.preprocess_image(image_bytes)
 
-        # 2. Execute inference (API preferred, local fallback if configured)
+        # 2. Execute inference across available backends
         if self.local_model_path and os.path.exists(self.local_model_path):
             raw_predictions = self._call_local_model(rgb_image)
-            provider = "Local Keras / ResNet-50"
+            provider = "Hugging Face Model (ResNet-50 / dvk65)"
         else:
             raw_predictions = self._call_hf_inference_api(processed_bytes)
-            provider = "Hugging Face Inference"
+            if self.space_url or self._get_space_url():
+                provider = "Hugging Face Space (dvk65/trash-classifier-resnet50)"
+            elif self._has_tensorflow():
+                provider = "Hugging Face Model (ResNet-50 / dvk65)"
+            else:
+                provider = "Hugging Face Inference"
 
         # 3. Parse and normalize predictions
         normalized_predictions = []

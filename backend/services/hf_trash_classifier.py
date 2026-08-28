@@ -1,0 +1,619 @@
+"""
+Hugging Face Trash Classifier Service (ResNet-50)
+Model: dvk65/trash-classifier-resnet50
+Hugging Face: https://huggingface.co/dvk65/trash-classifier-resnet50
+
+This service provides end-to-end integration for the dvk65/trash-classifier-resnet50
+model, fine-tuned on the 13 college trash categories from dvk65/TrashTypes.
+
+Supports:
+1. Official Hugging Face Inference API / Router (or dedicated Inference Endpoint).
+2. Optional local Keras / TensorFlow inference if model file is loaded locally.
+3. Preprocessing, error handling (401, 503 loading, 429 rate limit, timeouts).
+4. Output normalization into EcoSort waste categorization schema.
+"""
+
+import os
+import json
+import logging
+from typing import Dict, Any, List, Optional, Tuple
+
+import cv2
+import numpy as np
+import requests
+
+logger = logging.getLogger(__name__)
+
+# Default Hugging Face Model Identifier
+DEFAULT_HF_MODEL = "dvk65/trash-classifier-resnet50"
+HF_ROUTER_BASE = "https://router.huggingface.co/hf-inference/models"
+
+# 13 Target Class Names in exact dataset order (indices 0 to 12)
+TARGET_CLASSES: List[str] = [
+    "apples",
+    "bananas",
+    "bottles",
+    "cans",
+    "cardboard",
+    "cups",
+    "eggshells",
+    "generalcompost",
+    "mixers",
+    "peels",
+    "plasticbags",
+    "plastics",
+    "tissues",
+]
+
+# Domain taxonomy & disposal rules mapping for each class
+CLASS_METADATA: Dict[str, Dict[str, Any]] = {
+    "apples": {
+        "display_name": "Apple / Fruit Scrap",
+        "legacy_category": "Organic",
+        "waste_category": "WET_WASTE",
+        "recommended_bin": "GREEN_BIN",
+        "bin_label": "ORGANIC / WET WASTE",
+        "points": 5,
+        "emoji": "🍎",
+        "action": "Place fruit leftovers into the green organic/wet waste bin for composting.",
+        "response": (
+            "That looks like fruit food waste (apple). "
+            "Place it directly into your green organic or wet waste bin."
+        ),
+        "warning": False,
+    },
+    "bananas": {
+        "display_name": "Banana / Banana Peel",
+        "legacy_category": "Organic",
+        "waste_category": "WET_WASTE",
+        "recommended_bin": "GREEN_BIN",
+        "bin_label": "ORGANIC / WET WASTE",
+        "points": 5,
+        "emoji": "🍌",
+        "action": "Banana peels are organic compostable waste. Place them into the green wet waste bin.",
+        "response": (
+            "That is an organic banana peel. "
+            "Separate it from any plastic packaging and send it to compost or the green bin."
+        ),
+        "warning": False,
+    },
+    "bottles": {
+        "display_name": "Plastic Bottle",
+        "legacy_category": "Plastic",
+        "waste_category": "DRY_WASTE",
+        "recommended_bin": "BLUE_BIN",
+        "bin_label": "RECYCLABLE / DRY WASTE",
+        "points": 10,
+        "emoji": "🧴",
+        "action": "Empty any remaining liquid, rinse lightly, crush, and place in the blue recyclable dry waste bin.",
+        "response": (
+            "That looks like a plastic bottle. "
+            "Empty and rinse it, then place it in the blue recyclable waste bin."
+        ),
+        "warning": False,
+    },
+    "cans": {
+        "display_name": "Metal / Aluminium Can",
+        "legacy_category": "Metal",
+        "waste_category": "RECYCLABLE_WASTE",
+        "recommended_bin": "BLUE_BIN",
+        "bin_label": "RECYCLABLE / METAL",
+        "points": 10,
+        "emoji": "🥫",
+        "action": "Empty contents, give it a quick rinse, and place with recyclable metal in the blue bin.",
+        "response": (
+            "That looks like a recyclable aluminium or metal can. "
+            "Empty and rinse it before placing it in the blue bin."
+        ),
+        "warning": False,
+    },
+    "cardboard": {
+        "display_name": "Cardboard Box / Packaging",
+        "legacy_category": "Paper",
+        "waste_category": "RECYCLABLE_WASTE",
+        "recommended_bin": "BLUE_BIN",
+        "bin_label": "PAPER / DRY WASTE",
+        "points": 5,
+        "emoji": "📦",
+        "action": "Flatten the cardboard, keep it clean and dry, and place it in the blue paper recycling bin.",
+        "response": (
+            "That looks like cardboard packaging. "
+            "Flatten it, ensure it stays dry, and place it in the blue recycling bin."
+        ),
+        "warning": False,
+    },
+    "cups": {
+        "display_name": "Disposable Cup",
+        "legacy_category": "Plastic",
+        "waste_category": "DRY_WASTE",
+        "recommended_bin": "BLUE_BIN",
+        "bin_label": "RECYCLABLE / DRY WASTE",
+        "points": 10,
+        "emoji": "🥤",
+        "action": "Empty any residual liquid, discard straws/lids separately, and place in the dry waste bin.",
+        "response": (
+            "That looks like a disposable cup. "
+            "Empty any liquid completely and place it in dry waste."
+        ),
+        "warning": False,
+    },
+    "eggshells": {
+        "display_name": "Eggshells",
+        "legacy_category": "Organic",
+        "waste_category": "WET_WASTE",
+        "recommended_bin": "GREEN_BIN",
+        "bin_label": "ORGANIC / WET WASTE",
+        "points": 5,
+        "emoji": "🥚",
+        "action": "Eggshells are rich in minerals for compost. Place them into your green wet waste bin.",
+        "response": (
+            "Eggshells are great for compost. "
+            "Place them directly into your green organic or wet waste bin."
+        ),
+        "warning": False,
+    },
+    "generalcompost": {
+        "display_name": "Leftover Food / General Compost",
+        "legacy_category": "Organic",
+        "waste_category": "WET_WASTE",
+        "recommended_bin": "GREEN_BIN",
+        "bin_label": "ORGANIC / WET WASTE",
+        "points": 5,
+        "emoji": "🥗",
+        "action": "Separate from any non-biodegradable packaging and place in the green wet waste bin.",
+        "response": (
+            "That is organic food waste. "
+            "Separate it from any packaging and place it in the green organic bin."
+        ),
+        "warning": False,
+    },
+    "mixers": {
+        "display_name": "Wooden Coffee Stirrer / Mixer",
+        "legacy_category": "Organic",
+        "waste_category": "DRY_WASTE",
+        "recommended_bin": "BLUE_BIN",
+        "bin_label": "DRY WASTE / COMPOST",
+        "points": 5,
+        "emoji": "🥢",
+        "action": "Clean wooden stirrers can be composted or placed with dry waste according to local guidelines.",
+        "response": (
+            "That looks like a wooden beverage stirrer. "
+            "Place it with dry waste or local compost collection."
+        ),
+        "warning": False,
+    },
+    "peels": {
+        "display_name": "Orange / Citrus Peel",
+        "legacy_category": "Organic",
+        "waste_category": "WET_WASTE",
+        "recommended_bin": "GREEN_BIN",
+        "bin_label": "ORGANIC / WET WASTE",
+        "points": 5,
+        "emoji": "🍊",
+        "action": "Citrus peels are organic waste. Place them into the green wet waste or compost bin.",
+        "response": (
+            "That looks like fruit peel waste. "
+            "Place it in the green organic or wet waste bin."
+        ),
+        "warning": False,
+    },
+    "plasticbags": {
+        "display_name": "Plastic Bag",
+        "legacy_category": "Plastic",
+        "waste_category": "DRY_WASTE",
+        "recommended_bin": "BLUE_BIN",
+        "bin_label": "RECYCLABLE / DRY WASTE",
+        "points": 10,
+        "emoji": "🛍️",
+        "action": "Make sure the plastic bag is empty and dry. Place it in dry waste or your local soft plastics drop-off.",
+        "response": (
+            "That is a plastic bag. "
+            "Ensure it is clean and dry, then place it in recyclable dry waste."
+        ),
+        "warning": False,
+    },
+    "plastics": {
+        "display_name": "Plastic Wrapper / Packaging",
+        "legacy_category": "Plastic",
+        "waste_category": "DRY_WASTE",
+        "recommended_bin": "BLUE_BIN",
+        "bin_label": "RECYCLABLE / DRY WASTE",
+        "points": 10,
+        "emoji": "🍫",
+        "action": "Ensure it is free of food residue and dispose of it with dry recyclable waste in the blue bin.",
+        "response": (
+            "That looks like plastic wrapping or packaging. "
+            "Empty any food residue and place it in the blue dry waste bin."
+        ),
+        "warning": False,
+    },
+    "tissues": {
+        "display_name": "Tissue Paper / Napkin",
+        "legacy_category": "Paper",
+        "waste_category": "DRY_WASTE",
+        "recommended_bin": "BLUE_BIN",
+        "bin_label": "PAPER / DRY WASTE",
+        "points": 5,
+        "emoji": "🧻",
+        "action": "Dry tissue paper and napkins can be placed in dry waste. Soiled tissues should follow municipal sanitary guidelines.",
+        "response": (
+            "That is tissue paper. "
+            "Place clean paper in dry waste, or follow local sanitary guidelines if soiled."
+        ),
+        "warning": False,
+    },
+}
+
+
+class HuggingFaceInferenceError(Exception):
+    """Base exception for Hugging Face inference errors."""
+
+    def __init__(self, message: str, status_code: int = 500, details: Optional[Dict[str, Any]] = None):
+        super().__init__(message)
+        self.message = message
+        self.status_code = status_code
+        self.details = details or {}
+
+
+class HuggingFaceAuthError(HuggingFaceInferenceError):
+    """Raised when Hugging Face API key is missing or invalid."""
+
+    def __init__(self, message: str = "Hugging Face API key is missing or unauthorized."):
+        super().__init__(
+            message=message,
+            status_code=401,
+            details={
+                "hint": "Set HUGGINGFACE_API_KEY in your backend/.env file with a valid read token from https://huggingface.co/settings/tokens"
+            },
+        )
+
+
+class HuggingFaceModelLoadingError(HuggingFaceInferenceError):
+    """Raised when Hugging Face model is currently loading/warming up (HTTP 503)."""
+
+    def __init__(self, estimated_time: Optional[float] = None):
+        msg = "Hugging Face model dvk65/trash-classifier-resnet50 is currently loading."
+        if estimated_time:
+            msg += f" Estimated warm-up time: {estimated_time:.1f} seconds. Please retry shortly."
+        super().__init__(
+            message=msg,
+            status_code=503,
+            details={"estimated_time": estimated_time, "is_loading": True},
+        )
+
+
+class HuggingFaceRateLimitError(HuggingFaceInferenceError):
+    """Raised when Hugging Face rate limit is reached (HTTP 429)."""
+
+    def __init__(self, message: str = "Hugging Face rate limit reached. Please wait before retrying."):
+        super().__init__(message=message, status_code=429)
+
+
+class HuggingFaceTrashClassifier:
+    """Production service for dvk65/trash-classifier-resnet50."""
+
+    def __init__(
+        self,
+        api_key: Optional[str] = None,
+        model_name: Optional[str] = None,
+        endpoint_url: Optional[str] = None,
+        local_model_path: Optional[str] = None,
+        timeout: int = 35,
+    ):
+        self.api_key = api_key or os.getenv("HUGGINGFACE_API_KEY") or os.getenv("HF_TOKEN")
+        self.model_name = model_name or os.getenv("HUGGINGFACE_MODEL") or DEFAULT_HF_MODEL
+        self.endpoint_url = endpoint_url or os.getenv("HUGGINGFACE_INFERENCE_ENDPOINT")
+        self.local_model_path = local_model_path or os.getenv("HUGGINGFACE_LOCAL_MODEL_PATH")
+        self.timeout = timeout
+        self._local_model = None
+
+        # Determine target API URL
+        if self.endpoint_url:
+            self.api_url = self.endpoint_url
+        else:
+            self.api_url = f"{HF_ROUTER_BASE}/{self.model_name}"
+
+    def is_configured(self) -> bool:
+        """Returns True if the service has an API key or local model available."""
+        return bool(self.api_key or self.local_model_path)
+
+    def preprocess_image(
+        self, image_bytes: bytes, max_dimension: int = 1600
+    ) -> Tuple[bytes, np.ndarray, int, int]:
+        """Validates and preprocesses image bytes using OpenCV.
+
+        Returns:
+            Tuple of (processed_jpeg_bytes, decoded_rgb_image, width, height)
+        """
+        if not image_bytes:
+            raise ValueError("Image data is empty.")
+
+        image_buffer = np.frombuffer(image_bytes, dtype=np.uint8)
+        decoded_bgr = cv2.imdecode(image_buffer, cv2.IMREAD_COLOR)
+
+        if decoded_bgr is None or decoded_bgr.size == 0:
+            raise ValueError("Could not decode the uploaded image. Please ensure it is a valid JPEG/PNG image.")
+
+        height, width = decoded_bgr.shape[:2]
+        if height <= 0 or width <= 0:
+            raise ValueError("The uploaded image has invalid dimensions.")
+
+        largest_dim = max(width, height)
+        if largest_dim > max_dimension:
+            scale = max_dimension / largest_dim
+            new_w = round(width * scale)
+            new_h = round(height * scale)
+            resized = cv2.resize(decoded_bgr, (new_w, new_h), interpolation=cv2.INTER_AREA)
+        else:
+            resized = decoded_bgr
+
+        # Convert BGR to RGB for model array
+        rgb_image = cv2.cvtColor(resized, cv2.COLOR_BGR2RGB)
+
+        # Encode back to high-quality JPEG for API submission
+        encoded_ok, jpeg_buf = cv2.imencode(".jpg", resized, [cv2.IMWRITE_JPEG_QUALITY, 92])
+        if not encoded_ok:
+            raise ValueError("Failed to encode processed image.")
+
+        return jpeg_buf.tobytes(), rgb_image, width, height
+
+    def _resolve_label(self, raw_label: Any) -> Tuple[str, Optional[int]]:
+        """Maps any Hugging Face label output format to our standardized class name."""
+        clean = str(raw_label).strip().lower()
+
+        # Direct match with known classes
+        if clean in CLASS_METADATA:
+            return clean, TARGET_CLASSES.index(clean)
+
+        # Match LABEL_0 .. LABEL_12 pattern commonly returned by Hugging Face
+        if clean.startswith("label_") or clean.startswith("label "):
+            suffix = clean.replace("label_", "").replace("label ", "").strip()
+            if suffix.isdigit():
+                idx = int(suffix)
+                if 0 <= idx < len(TARGET_CLASSES):
+                    matched = TARGET_CLASSES[idx]
+                    return matched, idx
+
+        # Partial matching fallback
+        for known_class in TARGET_CLASSES:
+            if known_class in clean or clean in known_class:
+                return known_class, TARGET_CLASSES.index(known_class)
+
+        # Unknown label
+        return clean, None
+
+    def _call_hf_inference_api(self, image_bytes: bytes) -> List[Dict[str, Any]]:
+        """Executes inference via Hugging Face Inference API / Router."""
+        if not self.api_key:
+            raise HuggingFaceAuthError(
+                "HUGGINGFACE_API_KEY is not configured in backend/.env. "
+                "Please configure a Hugging Face user access token."
+            )
+
+        headers = {
+            "Authorization": f"Bearer {self.api_key.strip()}",
+            "Content-Type": "image/jpeg",
+            "Accept": "application/json",
+            "x-use-cache": "true",
+            "x-wait-for-model": "true",
+        }
+
+        try:
+            logger.info("Calling Hugging Face Inference endpoint: %s", self.api_url)
+            response = requests.post(
+                self.api_url,
+                headers=headers,
+                data=image_bytes,
+                timeout=(10.0, float(self.timeout)),
+            )
+        except requests.exceptions.Timeout:
+            raise HuggingFaceInferenceError(
+                f"Hugging Face Inference API timed out after {self.timeout}s.",
+                status_code=504,
+            )
+        except requests.exceptions.ConnectionError as err:
+            raise HuggingFaceInferenceError(
+                f"Could not connect to Hugging Face Inference API: {err}",
+                status_code=502,
+            )
+        except requests.exceptions.RequestException as err:
+            raise HuggingFaceInferenceError(
+                f"Request to Hugging Face failed: {err}",
+                status_code=500,
+            )
+
+        status = response.status_code
+
+        if status == 401:
+            raise HuggingFaceAuthError(
+                "Hugging Face authorization failed. Your HUGGINGFACE_API_KEY is invalid or expired."
+            )
+
+        if status == 429:
+            raise HuggingFaceRateLimitError()
+
+        if status == 503:
+            try:
+                err_data = response.json()
+                est_time = err_data.get("estimated_time")
+            except Exception:
+                est_time = None
+            raise HuggingFaceModelLoadingError(estimated_time=est_time)
+
+        if status >= 400:
+            error_msg = response.text
+            try:
+                err_json = response.json()
+                if "error" in err_json:
+                    error_msg = err_json["error"]
+            except Exception:
+                pass
+            raise HuggingFaceInferenceError(
+                f"Hugging Face Inference API error ({status}): {error_msg}",
+                status_code=status,
+            )
+
+        try:
+            predictions = response.json()
+        except json.JSONDecodeError:
+            raise HuggingFaceInferenceError(
+                f"Hugging Face returned invalid non-JSON response: {response.text[:200]}",
+                status_code=502,
+            )
+
+        # Format validation: list of classification items [{"label": ..., "score": ...}]
+        if isinstance(predictions, dict):
+            if "error" in predictions:
+                raise HuggingFaceInferenceError(predictions["error"], status_code=500)
+            if "predictions" in predictions and isinstance(predictions["predictions"], list):
+                predictions = predictions["predictions"]
+            else:
+                # If wrapped in single result
+                predictions = [predictions]
+
+        if not isinstance(predictions, list) or len(predictions) == 0:
+            raise HuggingFaceInferenceError(
+                "Hugging Face returned an unexpected response structure.",
+                status_code=502,
+                details={"raw_response": str(predictions)[:300]},
+            )
+
+        return predictions
+
+    def _call_local_model(self, rgb_image: np.ndarray) -> List[Dict[str, Any]]:
+        """Executes inference locally using TensorFlow/Keras if installed and model file exists."""
+        try:
+            import tensorflow as tf  # pylint: disable=import-outside-toplevel
+        except ImportError:
+            raise HuggingFaceInferenceError(
+                "TensorFlow is not installed in the local environment for local model execution.",
+                status_code=500,
+            )
+
+        if self._local_model is None:
+            if not self.local_model_path or not os.path.exists(self.local_model_path):
+                raise HuggingFaceInferenceError(
+                    f"Local model file not found at: {self.local_model_path}",
+                    status_code=404,
+                )
+            logger.info("Loading local Keras model from %s...", self.local_model_path)
+            self._local_model = tf.keras.models.load_model(self.local_model_path)
+
+        # Preprocess input (Resizing to 224x224, float32, / 255.0)
+        resized = cv2.resize(rgb_image, (224, 224), interpolation=cv2.INTER_AREA)
+        input_batch = np.expand_dims(resized.astype(np.float32), axis=0)
+
+        preds = self._local_model.predict(input_batch, verbose=0)[0]
+        result = []
+        for idx, score in enumerate(preds):
+            label_name = TARGET_CLASSES[idx] if idx < len(TARGET_CLASSES) else f"class_{idx}"
+            result.append({"label": label_name, "score": float(score)})
+
+        result.sort(key=lambda x: x["score"], reverse=True)
+        return result
+
+    def classify_image(self, image_bytes: bytes) -> Dict[str, Any]:
+        """Classifies an image using the Hugging Face model and normalizes the output.
+
+        Args:
+            image_bytes: Raw bytes of the uploaded image.
+
+        Returns:
+            Normalized dictionary containing classification, disposal instructions,
+            confidence score, top-k predictions, and backward-compatible fields.
+        """
+        # 1. Preprocess image
+        processed_bytes, rgb_image, width, height = self.preprocess_image(image_bytes)
+
+        # 2. Execute inference (API preferred, local fallback if configured)
+        if self.local_model_path and os.path.exists(self.local_model_path):
+            raw_predictions = self._call_local_model(rgb_image)
+            provider = "Local Keras / ResNet-50"
+        else:
+            raw_predictions = self._call_hf_inference_api(processed_bytes)
+            provider = "Hugging Face Inference"
+
+        # 3. Parse and normalize predictions
+        normalized_predictions = []
+        for pred in raw_predictions:
+            raw_lbl = pred.get("label", "")
+            score = float(pred.get("score", 0.0))
+            matched_class, class_idx = self._resolve_label(raw_lbl)
+            meta = CLASS_METADATA.get(matched_class, {})
+
+            normalized_predictions.append({
+                "raw_label": str(raw_lbl),
+                "resolved_class": matched_class,
+                "display_name": meta.get("display_name", matched_class.capitalize()),
+                "waste_category": meta.get("waste_category", "UNKNOWN"),
+                "recommended_bin": meta.get("recommended_bin", "UNKNOWN"),
+                "score": round(score, 4),
+            })
+
+        normalized_predictions.sort(key=lambda x: x["score"], reverse=True)
+
+        if not normalized_predictions:
+            raise HuggingFaceInferenceError(
+                "Model returned no predictions.",
+                status_code=502,
+            )
+
+        top_pred = normalized_predictions[0]
+        top_class = top_pred["resolved_class"]
+        confidence = top_pred["score"]
+
+        # If top class is recognized, grab rich metadata
+        if top_class in CLASS_METADATA:
+            data = CLASS_METADATA[top_class]
+            detected_item = data["display_name"]
+            waste_category = data["waste_category"]
+            recommended_bin = data["recommended_bin"]
+            disposal_instruction = data["action"]
+            legacy_category = data["legacy_category"]
+            bin_name = data["bin_label"]
+            points = data["points"]
+            response_msg = data["response"]
+            warning = data["warning"]
+            emoji = data["emoji"]
+        else:
+            # Fallback for unrecognized class
+            detected_item = str(top_class).capitalize()
+            waste_category = "UNKNOWN"
+            recommended_bin = "UNKNOWN"
+            disposal_instruction = "Check local municipality guidelines for disposal of this item."
+            legacy_category = "Unknown"
+            bin_name = "UNKNOWN"
+            points = 0
+            response_msg = f"Detected {detected_item} with {round(confidence * 100)}% confidence."
+            warning = False
+            emoji = "♻️"
+
+        # 4. Return normalized structured response
+        return {
+            "success": True,
+            "detected_item": detected_item,
+            "waste_category": waste_category,
+            "recommended_bin": recommended_bin,
+            "disposal_instruction": disposal_instruction,
+            "confidence": confidence,
+            # Top-3 predictions for transparent AI breakdown
+            "top_predictions": normalized_predictions[:3],
+            # Model metadata
+            "model_info": {
+                "name": self.model_name,
+                "provider": provider,
+                "architecture": "ResNet-50",
+                "huggingface_url": f"https://huggingface.co/{self.model_name}",
+            },
+            # Backward-compatible fields for existing frontend
+            "key": legacy_category,
+            "item": detected_item,
+            "category": legacy_category,
+            "bin": bin_name,
+            "points": points,
+            "action": disposal_instruction,
+            "response": response_msg,
+            "warning": warning,
+            "emoji": emoji,
+            "image_dimensions": {"width": width, "height": height},
+        }

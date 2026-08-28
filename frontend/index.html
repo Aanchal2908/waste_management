@@ -1,0 +1,95 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="theme-color" content="#f4f8f2" />
+  <title>EcoSort AI | Intelligent Waste Assistant</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Syne:wght@600;700;800&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <a class="brand" href="#top" aria-label="EcoSort AI home">
+        <span class="brand-mark"><span></span></span>
+        <span><strong>EcoSort</strong> <b>AI</b><small>Intelligent waste, better world.</small></span>
+      </a>
+      <div class="header-meta">
+        <div class="live-status"><i></i> SYSTEM ONLINE</div>
+        <div class="points-pill"><span>✦</span><span>Eco Points <strong id="pointsValue">120</strong></span></div>
+        <button class="icon-button" id="soundToggle" title="Toggle voice responses" aria-label="Toggle voice responses">◒</button>
+      </div>
+    </header>
+
+    <main id="top">
+      <section class="intro-row">
+        <div>
+          <p class="eyebrow">PERSONAL WASTE INTELLIGENCE <span>•</span> 01</p>
+          <h1>Make every discard<br /><em>count.</em></h1>
+        </div>
+        <p class="intro-copy">Meet your pocket-sized environmental co-pilot. Ask, show, and sort with confidence.</p>
+      </section>
+
+      <section class="workspace-grid">
+        <section class="assistant-panel" aria-labelledby="assistantTitle">
+          <div class="section-label"><span class="number">01</span><span id="assistantTitle">AI ASSISTANT</span><span class="line"></span><span class="muted">ECOBIN / READY</span></div>
+          <div class="assistant-stage">
+            <div class="ambient-ring ring-one"></div><div class="ambient-ring ring-two"></div>
+            <div class="speech-bubble" id="speechBubble"><span class="bubble-label">ECOBIN AI <i></i></span><p id="assistantMessage">Hey there. Show me something you’re about to throw away, and I’ll help it find the right home.</p></div>
+            <div class="dustbin-wrap" id="dustbinWrap">
+              <div class="dustbin-shadow"></div>
+              <div class="dustbin" id="dustbin" data-state="idle">
+                <div class="lid"><div class="lid-sensor"></div></div>
+                <div class="dustbin-body">
+                  <div class="face"><div class="eye eye-left"></div><div class="eye eye-right"></div><div class="mouth"><span></span></div></div>
+                  <div class="bin-display"><span class="display-dot"></span><span id="stateText">READY TO HELP</span></div>
+                </div>
+                <div class="bin-base"></div>
+              </div>
+              <div class="listening-orbit"><span></span><span></span><span></span></div>
+            </div>
+            <div class="assistant-caption"><span class="pulse-dot"></span><span id="assistantStatus">Listening for your next question</span></div>
+          </div>
+          <div class="talk-area">
+            <button class="talk-button" id="talkButton"><span class="mic-icon">⌕</span><span id="talkLabel">Talk to EcoSort</span><kbd>SPACE</kbd></button>
+            <p class="privacy-note">Your voice stays in this browser <span>•</span> Speech recognition is optional</p>
+          </div>
+          <div class="conversation" id="conversation" aria-live="polite">
+            <div class="conversation-head"><span>RECENT CONVERSATION</span><span id="conversationCount">01</span></div>
+            <div class="chat-list" id="chatList"><div class="chat-message ecobin"><span class="chat-avatar">✦</span><div><span class="chat-name">ECOBIN AI <time>NOW</time></span><p>Ask me about any material, or let me identify it for you.</p></div></div></div>
+          </div>
+        </section>
+
+        <section class="scanner-column" aria-labelledby="scannerTitle">
+          <div class="section-label"><span class="number">02</span><span id="scannerTitle">WASTE SCANNER</span><span class="line"></span><span class="muted">VISION / DEMO MODE</span></div>
+          <div class="scanner-card">
+            <div class="scanner-topline"><div><span class="card-kicker">OBJECT RECOGNITION</span><h2>What are we<br /><span>sorting today?</span></h2></div><span class="scan-index">SCAN<br /><strong>001</strong></span></div>
+            <div class="camera-frame" id="cameraFrame"><video id="cameraFeed" autoplay playsinline muted></video><div class="camera-placeholder" id="cameraPlaceholder"><span class="camera-glyph">◉</span><p>Camera preview is ready</p><small>Start your camera to scan an item</small></div><div class="corner corner-tl"></div><div class="corner corner-tr"></div><div class="corner corner-bl"></div><div class="corner corner-br"></div><div class="scan-line"></div><div class="camera-note"><span><i></i> LIVE FEED</span><span id="cameraResolution">NO SIGNAL</span></div></div>
+            <div class="scanner-actions"><button class="primary-button" id="cameraButton"><span>◉</span> Start Camera</button><button class="secondary-button" id="detectButton"><span>⌕</span> Detect Waste</button></div>
+            <label class="upload-button" for="imageUpload"><span>↑</span> Or upload a photo <input type="file" id="imageUpload" accept="image/*" /></label>
+            <div class="analysis-status" id="analysisStatus" aria-live="polite"><span class="analysis-icon">✦</span><span id="analysisText">Ready when you are. I’ll take a closer look.</span><span class="analysis-dots"><i></i><i></i><i></i></span></div>
+            <div class="result-area" id="resultArea"></div>
+          </div>
+          <div class="tip-strip"><span class="tip-icon">✣</span><p><strong>Sorting tip</strong> Empty containers before recycling. A little preparation makes a big difference.</p><span>↗</span></div>
+        </section>
+      </section>
+
+      <section class="impact-section" aria-labelledby="impactTitle">
+        <div class="section-label"><span class="number">03</span><span id="impactTitle">ENVIRONMENTAL IMPACT</span><span class="line"></span><span class="muted">LIVE PROGRESS</span></div>
+        <div class="impact-content">
+          <div class="plant-scene"><div class="sun-dot"></div><div class="soil"><div class="plant" id="plant"><div class="stem"></div><div class="leaf leaf-left"></div><div class="leaf leaf-right"></div><div class="leaf leaf-top"></div></div><span class="seed" id="seed"></span></div></div>
+          <div class="impact-copy"><p class="eyebrow">SMALL ACTIONS / REAL MOMENTUM</p><h2 id="impactTitleText">Your actions are helping<br /><em>the planet grow.</em></h2><p id="impactMessage">Start sorting waste to help the planet grow.</p></div>
+          <div class="impact-stats"><div><span>IMPACT SCORE</span><strong id="impactScore">120</strong><small>eco points</small></div><div><span>CORRECT ACTIONS</span><strong id="actionCount">0</strong><small>items sorted</small></div></div>
+        
+        </div>
+      </section>
+    </main>
+    <footer><span>ECOSORT AI / PROTOTYPE 01</span><span>BUILT FOR A CLEANER TOMORROW <span class="footer-leaf">⌁</span></span></footer>
+  </div>
+  <div class="toast" id="toast" role="status"><span class="toast-icon">✦</span><div><strong id="toastTitle">Great job!</strong><p id="toastMessage">You correctly handled your waste.</p></div><b id="toastPoints">+10</b></div>
+  <script src="script.js"></script>
+</body>
+</html>
